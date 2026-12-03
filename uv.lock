@@ -82,7 +82,7 @@ wheels = [
 
 [[package]]
 name = "dead-mans-switch"
-version = "0.1.0"
+version = "3.0.0"
 source = { virtual = "." }
 
 [package.dev-dependencies]

@@ -1,6 +1,6 @@
 [project]
 name = "dead-mans-switch"
-version = "0.1.0"
+version = "3.0.0"
 description = "GitHub Actions-powered dead man's switch emailer"
 requires-python = ">=3.13"
 dependencies = []
