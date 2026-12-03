@@ -263,9 +263,9 @@ class TestFetchAgainstFakeWire:
             author_patterns=[],
             message_patterns=[],
         )
-        assert result is False
+        assert result is None
         out = capsys.readouterr().out
-        assert "::warning::Public activity check unavailable" in out
+        assert "::warning::Public activity is unavailable" in out
 
     def test_200_with_non_list_body_fails_closed(
         self,
@@ -289,8 +289,8 @@ class TestFetchAgainstFakeWire:
             author_patterns=[],
             message_patterns=[],
         )
-        assert result is False
-        assert "::warning::Public activity check unavailable" in capsys.readouterr().out
+        assert result is None
+        assert "::warning::Public activity is unavailable" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +333,7 @@ class TestFetchPublicEvents:
 
         out = _fetch_public_events("alice", token="abc123")
         assert out == []
-        assert captured["url"] == "https://api.github.com/users/alice/events/public"
+        assert captured["url"] == "https://api.github.com/users/alice/events/public?per_page=100&page=1"
         # urllib title-cases header names
         assert captured["headers"]["User-agent"] == "dead-mans-switch"
         assert captured["headers"]["Accept"] == "application/vnd.github+json"
@@ -627,7 +627,7 @@ class TestHasRecentPublicActivity:
         ev = gh_event(login="alice", created_at=hours_ago(1))
         ev["repo"] = "not-a-dict"
         fake_github_events.events = [ev]
-        assert self._call() is True
+        assert self._call() is None
 
     def test_skips_event_without_created_at(
         self, fake_github_events: FakeGitHubEventsState
@@ -635,7 +635,7 @@ class TestHasRecentPublicActivity:
         ev = gh_event(login="alice")
         del ev["created_at"]
         fake_github_events.events = [ev]
-        assert self._call() is False
+        assert self._call() is None
 
     def test_skips_event_with_non_string_created_at(
         self, fake_github_events: FakeGitHubEventsState
@@ -643,7 +643,7 @@ class TestHasRecentPublicActivity:
         ev = gh_event(login="alice")
         ev["created_at"] = 12345  # type: ignore[assignment]
         fake_github_events.events = [ev]
-        assert self._call() is False
+        assert self._call() is None
 
     def test_skips_event_with_unparseable_created_at(
         self, fake_github_events: FakeGitHubEventsState
@@ -723,10 +723,10 @@ class TestHasRecentPublicActivity:
             {},  # type: ignore[arg-type]
             None,
         )
-        assert self._call() is False
+        assert self._call() is None
         captured = capsys.readouterr()
         assert "::warning::" in captured.out
-        assert "Public activity check unavailable" in captured.out
+        assert "Public activity is unavailable" in captured.out
         # Don't leak the underlying error type/url — the warning is
         # generic by design.
         assert "401" not in captured.out
@@ -738,7 +738,7 @@ class TestHasRecentPublicActivity:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         fake_github_events.raise_exception = urllib.error.URLError("DNS fail")
-        assert self._call() is False
+        assert self._call() is None
         assert "::warning::" in capsys.readouterr().out
 
     def test_json_decode_error_fails_closed(
@@ -747,13 +747,13 @@ class TestHasRecentPublicActivity:
         fake_github_events.raise_exception = json.JSONDecodeError(
             "Expecting value", "garbage", 0
         )
-        assert self._call() is False
+        assert self._call() is None
 
     def test_timeout_fails_closed(
         self, fake_github_events: FakeGitHubEventsState
     ) -> None:
         fake_github_events.raise_exception = TimeoutError("slow")
-        assert self._call() is False
+        assert self._call() is None
 
     def test_filter_bug_propagates(
         self, fake_github_events: FakeGitHubEventsState, monkeypatch: pytest.MonkeyPatch
@@ -807,7 +807,7 @@ class TestHasRecentPublicActivity:
         ev = gh_event(login="alice", created_at=hours_ago(1))
         ev["actor"] = None
         fake_github_events.events = [ev]
-        assert self._call() is False
+        assert self._call() is None
 
     def test_http_client_exception_fails_closed(
         self, fake_github_events: FakeGitHubEventsState
@@ -819,7 +819,7 @@ class TestHasRecentPublicActivity:
         import http.client
 
         fake_github_events.raise_exception = http.client.BadStatusLine("garbage")
-        assert self._call() is False
+        assert self._call() is None
 
     def test_iso_timestamp_with_z_suffix_parses(
         self, fake_github_events: FakeGitHubEventsState
@@ -862,7 +862,7 @@ class TestConsultPublicActivity:
         monkeypatch.setenv("CHECK_PUBLIC_ACTIVITY", "true")
         # Both GH_USERNAME and GITHUB_REPOSITORY_OWNER unset.
         dms = DeadMansSwitch(48, 0, armed=False, manual_dispatch=False)
-        assert dms._consult_public_activity() is False
+        assert dms._consult_public_activity() is None
         out = capsys.readouterr().out
         assert "::warning::" in out
         assert "no GH_USERNAME" in out

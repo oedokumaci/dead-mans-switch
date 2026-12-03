@@ -51,54 +51,11 @@ class TestStrictArmedParsing:
 
 
 class TestSafeEnvExport:
-    def test_uses_base64_encoding(self, workflow: str) -> None:
-        """Multi-line secrets (PGP keys, paragraphs) must survive intact.
-        Base64 encoding the value side is what makes that work — assert both
-        the jq encode and the shell decode are actually present (substring
-        matches on 'base64' alone would pass even if either half was deleted)."""
-        assert re.search(r"\.value\s*\|\s*@base64", workflow), (
-            "jq must base64-encode the value side"
-        )
-        assert re.search(r"base64\s+-d", workflow), (
-            "shell must base64-decode each value"
-        )
-
-    def test_reserved_name_guard(self, workflow: str) -> None:
-        """A malicious or careless `vars.PATH` must not be exported."""
-        assert "RESERVED=" in workflow
-        # Spot-check the critical reserved names — PATH/HOME (process state),
-        # the LD_*/PYTHONPATH/SHELL family (dynamic-linker influence), and
-        # the bash-influence vectors (IFS, BASH_ENV, ENV, SHELLOPTS).
-        for name in (
-            "PATH", "HOME", "LD_PRELOAD", "PYTHONPATH",
-            "IFS", "BASH_ENV", "ENV", "SHELLOPTS", "PROMPT_COMMAND",
-        ):
-            assert name in workflow, f"reserved name {name!r} should appear in the allowlist"
-
-    def test_reserved_uses_github_wildcard(self, workflow: str) -> None:
-        """All GITHUB_* runtime vars (GITHUB_REF, GITHUB_SHA, GITHUB_ACTOR,
-        etc.) must be reserved, not just the half-dozen that someone
-        happened to think of. Same for RUNNER_*/ACTIONS_*."""
-        assert "GITHUB_.+" in workflow
-        assert "RUNNER_.+" in workflow
-        assert "ACTIONS_.+" in workflow
-
-    def test_uses_heredoc_for_github_env(self, workflow: str) -> None:
-        """Plain KEY=VALUE breaks on multi-line; heredoc is required. Check
-        the literal heredoc printf calls *and* that they redirect to
-        $GITHUB_ENV — the prior loose assertion would still pass if the
-        heredoc was written to /tmp by accident."""
-        assert re.search(r"printf\s+'%s<<%s\\n'", workflow), "key<<DELIM printf missing"
-        assert ">>" in workflow and '"$GITHUB_ENV"' in workflow, (
-            "must append to $GITHUB_ENV"
-        )
-
-    def test_random_heredoc_delimiter(self, workflow: str) -> None:
-        """A static `EOF` could be terminated by a literal `EOF` in a
-        secret. The delimiter must be randomised per-value."""
-        assert re.search(r'EOF_\$\(openssl\s+rand', workflow), (
-            "heredoc delimiter must be randomised per call to forclose injection"
-        )
+    def test_only_named_values_exposed(self, workflow):
+        assert "toJson(" not in workflow
+        assert "DMS_TEMPLATE_VALUES:" in workflow
+        assert "git remote set-url" not in workflow
+        assert "DMS_GIT_HEADER_FILE:" in workflow
 
 
 class TestSecretsHandling:
@@ -113,7 +70,7 @@ class TestSecretsHandling:
         assert '${{ inputs.armed }}\n          run:' not in workflow
 
     def test_git_token_routed_through_env_block(self, workflow: str) -> None:
-        assert "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}" in workflow
+        assert "GH_TOKEN: ${{ github.token }}" in workflow
 
 
 class TestConcurrency:
@@ -126,16 +83,6 @@ class TestConcurrency:
         """If a cron run is mid-send, killing it mid-batch is worse than
         letting the manual run queue."""
         assert "cancel-in-progress: false" in workflow
-
-
-class TestJqNullGuard:
-    def test_jq_filter_handles_null(self, workflow: str) -> None:
-        """`toJson(vars)` renders as `null` (not `{}`) when zero repo vars
-        are defined; without `(. // {})` the brand-new user's first run
-        aborts with `null has no keys`."""
-        assert "(. // {})" in workflow, (
-            "jq filter must coerce null to empty object"
-        )
 
 
 class TestYamlParses:
@@ -190,28 +137,7 @@ class TestLivenessFeatureWorkflowDefaults:
     string "false" so the feature stays off unless the user explicitly
     sets the repo variable."""
 
-    def test_workflow_defaults_check_public_activity_false(
-        self, workflow: str
-    ) -> None:
-        assert re.search(
-            r'CHECK_PUBLIC_ACTIVITY:\s*"false"', workflow
-        ), "workflow env block must default CHECK_PUBLIC_ACTIVITY to \"false\""
-
-    def test_gh_prefix_not_in_reserved_regex(self, workflow: str) -> None:
-        """GH_USERNAME, GH_ACTIVITY_TOKEN, BOT_AUTHOR_PATTERNS, and
-        BOT_MESSAGE_PATTERNS all need to pass through `export_one`.
-        Catches a future regression where someone adds `GH_*` (or any
-        of those names) to the RESERVED allowlist defensively."""
-        match = re.search(r"RESERVED='(\^[^']+)'", workflow)
-        assert match, "RESERVED regex must be defined in the workflow"
-        reserved_re = re.compile(match.group(1))
-        for var_name in (
-            "GH_USERNAME",
-            "GH_ACTIVITY_TOKEN",
-            "BOT_AUTHOR_PATTERNS",
-            "BOT_MESSAGE_PATTERNS",
-        ):
-            assert not reserved_re.match(var_name), (
-                f"{var_name!r} is matched by the RESERVED regex — it would "
-                "be silently refused by export_one."
-            )
+    def test_workflow_defaults_check_public_activity_false(self, workflow):
+        assert "vars.CHECK_PUBLIC_ACTIVITY || 'false'" in workflow
+        for name in ("GH_USERNAME", "GH_ACTIVITY_TOKEN", "BOT_AUTHOR_PATTERNS", "BOT_MESSAGE_PATTERNS"):
+            assert f"{name}:" in workflow

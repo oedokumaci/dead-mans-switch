@@ -19,6 +19,7 @@ addopts = [
     "-v",
     "--strict-markers",
     "--cov=dead_mans_switch",
+    "--cov=switch_state",
     "--cov-report=term-missing",
     "--cov-branch",
     "--cov-fail-under=100",
@@ -29,7 +30,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["dead_mans_switch"]
+source = ["dead_mans_switch", "switch_state"]
 
 [tool.coverage.report]
 show_missing = true

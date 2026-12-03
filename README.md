@@ -23,7 +23,7 @@ A **dead man's switch** that monitors your GitHub activity and automatically sen
 
 - **🆓 100% FREE** - Thanks to GitHub Actions free tier (compared to paid services that cost monthly)
 - **🔧 NO DEPENDENCIES** - Pure Python stdlib; just use this as a template and configure the variables
-- **🔒 ULTRA PRIVATE** - Your data never leaves GitHub (can run self-hosted actions for maximum privacy)
+- **🔒 ULTRA PRIVATE** - Keep configuration in a private repository; messages go to your SMTP provider and recipients
 - **⚡ EFFICIENT** - Takes seconds to run, won't impact your GitHub Actions quota
 - **🎨 FULLY CUSTOMIZABLE** - Write any emails you want, to anyone you want
 - **📧 BROAD EMAIL SUPPORT** - Works with 11 major providers (Gmail, Outlook, iCloud, Yahoo, ProtonMail, Fastmail, Zoho, AOL, GMX, Mail.com, Yandex) across 18 domain aliases
@@ -47,7 +47,7 @@ A **dead man's switch** that monitors your GitHub activity and automatically sen
 # You will still get confidential emails, but your configuration will be visible
 ```
 
-> **Threat model:** the switch assumes you are the only person with push access. The bot identifies its own commits by matching both author name (`dms_bot`) AND email (`dms@bot.github.com`), which raises the bar for accidental collisions, but anyone with push access could deliberately impersonate the bot. **Use a private repository with no collaborators.** Also avoid enabling branch protection rules on the default branch — required reviews, signed commits, or restricted pushes will block the bot's own `git push` and prevent the switch from advancing through the warning ladder.
+> **Who can operate the switch.** Use a personal repository and restrict write access to people and workflows you trust with its code and recipients. Armed runs verify the GitHub account that pushed to the default branch and use GitHub’s push timestamp. A collaborator or bot using its own account cannot supply an owner heartbeat, even if its commit has your name and email. Automation using your personal credential acts as you. Keep that credential off automated jobs. The Actions token must be allowed to make ordinary fast-forward state pushes. If branch rules reject them, the run stops.
 
 ### 2. Customize Your Emails
 
@@ -67,7 +67,10 @@ Go to your repository → Settings → Secrets and variables → Actions → New
 - `MY_EMAIL` - Your email address (Gmail, Outlook/Hotmail, iCloud, Yahoo, ProtonMail, Fastmail, Zoho, AOL, GMX, Mail.com, Yandex supported — see the full table in the [Email Setup Guide](#-email-setup-guide))
 - `MY_PASSWORD` - Your email app password (see [email setup guide](#-email-setup-guide))
 
-> **Template variables in your emails:** Any `${VAR}` placeholder in your `emails/*.txt` files is substituted from repo secrets/variables. If a referenced var is **not set**, the run **fails loudly** rather than silently leaking the literal placeholder. Add every var you reference as a repo secret (sensitive) or variable (non-sensitive). The script reads from `os.environ`, which on a GitHub runner also contains ambient values like `GITHUB_ACTOR`, `RUNNER_OS`, `HOME`, and `PATH` — don't name your placeholders the same as these or substitution will pick up the runner's value instead.
+- `DMS_DELIVERY_KEY` — optional. By default, receipt IDs depend on the repository, template name, and committed template bytes. Changing a recipient or other runtime value during a partial delivery requires operator reconciliation. To detect such changes automatically, generate an independent random secret once (for example with `openssl rand -hex 32`) and store it as an Actions secret. The switch then authenticates the rendered message and sender as part of the receipt. Back it up securely and keep the same value throughout any partial delivery.
+- `DMS_TEMPLATE_VALUES` — for custom email placeholders, create a secret containing a JSON object of names and string values, for example `{"EMERGENCY_SUBJECT":"House instructions","IMPORTANT_CONTACT":"contact@example.org"}`. JSON strings can contain escaped newlines. The five placeholder names in the shipped examples also have explicit workflow mappings for existing setups. A missing referenced value fails template validation. Other repository and runner secrets are unavailable to templates.
+
+**Upgrading an existing copy.** Move custom placeholders into `DMS_TEMPLATE_VALUES`, and push a fresh heartbeat to the default branch from your personal account. Keep any existing warning, delivery and terminal commits. Check the first scheduled Actions run for missing activity or permissions. Manual runs send only to your test mailbox.
 
 ### 4. Set Up Repository Variables
 
@@ -87,7 +90,7 @@ NUMBER_OF_WARNINGS = 2      # 2 silent warning commits (recommended)
 ARMED = false               # Test mode (change to true when ready)
 ```
 
-With the recommended settings (2 weeks + 2 warnings), your final emails will be sent approximately 6 weeks after your last commit. The rough formula is `HEARTBEAT_INTERVAL * (NUMBER_OF_WARNINGS + 1)`, plus up to one cron interval (24 h on the default schedule) per escalation — so the recommended config fires somewhere between 42 and 45 days after the owner's last commit.
+With the recommended settings (2 weeks + 2 warnings), your final emails will be sent approximately 6 weeks after your last authenticated push. The rough formula is `HEARTBEAT_INTERVAL * (NUMBER_OF_WARNINGS + 1)`, plus up to one cron interval (24 h on the default schedule) per escalation — so the recommended config fires somewhere between 42 and 45 days after the owner's last commit.
 
 ### 5. Commit and Push (only if you customized templates locally)
 
@@ -117,7 +120,7 @@ If any `${VAR}` placeholder is unset, any template is malformed, or `MY_EMAIL`/`
 
 ### 6. Sending Heartbeat Commits
 
-To keep the dead man's switch from triggering, you need to commit to the repository at least once every `HEARTBEAT_INTERVAL` hours. The commit message can be anything you want, here are two examples:
+Push to the default branch from your own GitHub account at least once per heartbeat interval. The server records when your account pushed, so the commit’s local author name, email and date do not identify you. For example:
 
 ```bash
 # Example 1.
@@ -136,7 +139,7 @@ Create `.txt` files in the `emails/` folder. The parser is strict:
 - Lines before the first blank line are headers (`key: value` format)
 - `To:` and `Subject:` are both required, and may not appear twice
 - Everything after the first blank line is the body
-- `${VAR}` placeholders anywhere in the file are substituted from repo secrets/variables; **missing vars fail the run**
+- `${VAR}` placeholders anywhere in the file are substituted from the explicit template values; **missing vars fail the run**
 - A bare `$` (e.g. `"You owe me $5"`, `"$HOME"`, regex `$` anchors) is left as literal text — only the `${IDENT}` form triggers substitution
 - Placeholder names must match `[A-Za-z_][A-Za-z0-9_]*` (the same constraint GitHub already enforces on repo variable/secret names). `${dash-name}` or `${space inside}` is silently left as literal text — by design.
 - UTF-8 with or without BOM is fine; CRLF line endings are normalized
@@ -205,7 +208,7 @@ If you copy any of the shipped `.txt.template` files to `.txt` and run with `ARM
 
 ### Environment Variable Examples
 
-Add more secrets/variables to customize your templates:
+Add the custom names to the DMS_TEMPLATE_VALUES secret before using them:
 
 ```
 To: ${GF_EMAIL}
@@ -229,57 +232,15 @@ The password for my accounts is ${BACKUP_PASSWORD}.
 - **2 warnings:** Recommended for most users (~6 weeks total with 2-week heartbeat — see the timing note next to step 4)
 - **4+ warnings:** If you're really forgetful
 
-### Resetting the switch after a false-positive fire
+### Delivery, interruptions and recovery
 
-Once a `passed away` commit lands on `main`, the switch enters
-`ALREADY_DECLARED_DEAD` permanently — daily crons become no-ops. This is
-intentional (it prevents a *second* mortality storm if the owner pushes
-again after a vacation false-positive). To clear it you have to manually
-rewrite history.
+At the final deadline the switch establishes a verified SMTP connection and pushes a delivery claim. It sends one message per committed template and records each SMTP acceptance before proceeding to the next. The terminal `passed away` commit is written after all acceptances. The Git commits contain opaque receipt identifiers. They omit recipient addresses and template text. An acceptance means the SMTP server accepted a message for delivery; a subsequent bounce remains possible.
 
-> **⚠️ Strongly consider disabling the workflow first** (Actions tab → "Dead
-> Man's Switch" → "Disable workflow"). If you force-push the terminal
-> commit away and leave the workflow on, the next time you're offline
-> long enough the switch will fire *again* — sending mortality emails to
-> people who already grieved last time. The no-revival invariant is
-> there for a reason; the recipe below is the escape hatch, not the
-> recommended path.
+If delivery stops, inspect the failed Actions run and the latest checkpoint. The next eligible run waits out a 30-minute claim, skips recorded acceptances and retries the remaining messages with the same Message-ID. A server may accept a message immediately before the runner loses the response or fails to save its receipt. SMTP offers no atomic operation across those systems, so that one message may be delivered twice. A changed committed template or template list holds further sends until you reconcile the settings. With DMS_DELIVERY_KEY, changes to the sender or rendered values also hold the batch. With default receipts, keep recipient mappings and other template values fixed during partial delivery. Restoring the original values and delivery key allows the existing batch to resume.
 
-```bash
-# 1. Find every bot-authored commit (warnings + passed away). Use exact
-# author matching — `--author=dms_bot` alone is a substring filter that
-# would also match contributors named e.g. "alice_dms_bot".
-git log --pretty=format:'%H %an %s' main \
-  | awk -F' ' '$2 == "dms_bot" {print $1, $0}'
+A new authenticated owner push restarts the warning ladder, including after a partial delivery. Existing receipts still suppress repeats. A terminal marker remains terminal, including after an owner push. If you genuinely need a new deployment, disable the old workflow and start a fresh private template copy with a new key and reviewed recipients. Leave the existing history intact for reconciliation.
 
-# 2. Drop ALL bot commits from the branch in one rebase. Cherry-pick
-# every non-bot commit on top of the last owner-authored commit. The
-# easiest spelling is:
-LAST_OWNER_SHA=$(git log --pretty=format:'%H|%an' main \
-  | awk -F'|' '$2 != "dms_bot" {print $1; exit}')
-git checkout -B main "$LAST_OWNER_SHA"
-
-# 3. Force-push.
-git push --force-with-lease origin main
-
-# 4. Push a fresh heartbeat (otherwise the switch's first cron run after
-# reset would immediately see the owner as inactive again).
-git commit --allow-empty -m "Heartbeat after reset"
-git push
-```
-
-If you only drop the terminal `passed away` commit but leave the prior
-`warning issued` commits in place, the next cron will see them as
-already-accrued warnings and could re-fire PASSED_AWAY within a single
-cron *without* going through the warning ladder again. Dropping every
-bot commit (step 2 above) is the only safe reset.
-
-> **Note on the public-activity feature:** if you keep
-> `CHECK_PUBLIC_ACTIVITY=true` after resetting, remember that the
-> override looks back over a period during which you may have been
-> unusually quiet (mourning, hospital, vacation). Don't rely on it
-> as your sole liveness signal in the first heartbeat cycle after
-> reset — push the heartbeat from step 4 promptly.
+During an armed run, templates are read from the exact committed tree, and empty state commits are built from its immutable Git tree. Local untracked, staged and unstaged files are excluded. Local armed runs need a fresh checkout, authenticated Git and GitHub CLI access, exported `GITHUB_REPOSITORY=owner/repository`, and a default-branch checkout. Use `--manual-dispatch` for local tests that should send only to yourself.
 
 ### Armed vs Test Mode
 - **Test Mode (`ARMED=false`):** Sends emails to you only for testing
@@ -294,208 +255,33 @@ state. See [GitHub activity as fallback liveness signal](#-optional-github-activ
 
 ## 🔍 Optional: GitHub activity as fallback liveness signal
 
-By default the switch only watches commits in *this* repo. If you commit
-frequently to **other** repos but rarely to this one, you can opt in to
-have the switch also check your public GitHub activity before advancing
-state. When enabled, an interval-passed heartbeat is "rescued" for one
-more cycle if your public activity feed shows non-bot events since the
-window started. The feature is **off by default**; turning it on accepts
-the trade-offs documented in the threat model below.
+An armed scheduled run checks authenticated activity on this repository’s default branch. The newest known push must match the checkout, and the switch must be able to verify the monitored owner’s heartbeat and any prior delivery checkpoints. Missing evidence or a stale checkout stops escalation. If you also work in other public repositories, the switch can check your public GitHub activity after the ordinary heartbeat deadline. An eligible event keeps you alive for that run.
 
 ### Setup
 
-1. **Create a fine-grained Personal Access Token.** GitHub docs:
-   https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens
-   - **Where:** GitHub → your avatar → *Settings* → *Developer
-     settings* → *Personal access tokens* → *Fine-grained tokens* →
-     *Generate new token*.
-   - **Token name:** anything (e.g. `dead-mans-switch`).
-   - **Expiration:** **1 year** (use *Custom* if you need exactly
-     365 days). The feature fails closed when the token expires —
-     you just lose this signal, no other harm. **Do NOT pick "No
-     expiration"**: a leaked non-expiring PAT is a forever
-     credential.
-   - **Resource owner:** yourself.
-   - **Repository access:** *Public Repositories (read-only)* is
-     fine — the endpoint we hit is the public events feed.
-   - **Permissions:** **leave every checkbox under "Repository
-     permissions" and "Account permissions" at *No access*.** The
-     token only proves you are you; the endpoint reads publicly
-     available data.
-   - Click **Generate token** and copy the value.
-2. Add the token as a **repo secret** named `GH_ACTIVITY_TOKEN`.
-   - **Where:** repo → *Settings* → *Secrets and variables* →
-     *Actions* → *Secrets* tab → *New repository secret*.
-   - Paste **without trailing whitespace, newlines, or quotes** —
-     the script rejects malformed tokens at startup with a clear
-     error in the Actions log.
-3. Add a **repo variable** named `CHECK_PUBLIC_ACTIVITY` with the
-   value `true` (lowercase, no quotes, no spaces).
-   - **Where:** same screen as step 2, but the *Variables* tab.
-   - Strict-parsed: `"yes"`, `"1"`, `"TRUE"`, `" true "` all fail
-     loudly at startup.
-4. (Optional) Repo variable `GH_USERNAME` — only set this if your
-   personal GitHub handle differs from the **owner of this repo**
-   (e.g. if you've transferred the repo into a GitHub
-   organization). **Triple-check the spelling**: a typo here
-   silently queries someone else's account, and the switch never
-   fires. If `GH_USERNAME` differs from `GITHUB_REPOSITORY_OWNER`,
-   the workflow emits a `::notice::` on **every cron and every
-   manual dispatch** — so you can verify immediately by running the
-   workflow manually (the API call itself is short-circuited on
-   manual dispatch, but the validation notices still fire).
-   - **Org-owned repos:** you **must** set `GH_USERNAME` to your
-     personal handle. Otherwise the feature queries the org's
-     event stream, which is unrelated to your activity.
-5. (Optional) Repo variable `BOT_AUTHOR_PATTERNS` — newline-
-   separated regexes for bot **GitHub logins** beyond the built-in
-   `[bot]` suffix (so `dependabot[bot]`, `github-actions[bot]`,
-   etc. are already filtered for free). Example value:
-   ```
-   ^renovate$
-   ^github-actions$
-   ```
-6. (Optional) Repo variable `BOT_MESSAGE_PATTERNS` — newline-
-   separated regexes that match against PR/issue/comment/review/
-   release text. Each pattern runs against at most 4 KB of text
-   per field (ReDoS defense). Example value:
-   ```
-   ^chore\(deps\):
-   ^Bump .* from .* to .*$
-   ```
+1. In *Settings → Secrets and variables → Actions → Variables*, set `CHECK_PUBLIC_ACTIVITY` to the literal `true`. `false` or an unset value disables the additional check. For a personally owned repository, the monitored login defaults to its owner. For an organization repository, set `GH_USERNAME` to your personal GitHub login. Update an explicit `GH_USERNAME` if you rename your account.
+2. The public feed accepts unauthenticated requests. To use an authenticated request budget, create a fine-grained personal access token with an expiration and public repository access. This endpoint requires no additional account or repository permissions. Store the token as `GH_ACTIVITY_TOKEN` in the repository’s Actions **Secrets** tab. Paste the token without quotes or trailing whitespace. [GitHub’s access-token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) · [Public user events API](https://docs.github.com/en/rest/activity/events#list-public-events-for-a-user)
+3. If you filter automation, set `BOT_AUTHOR_PATTERNS` or `BOT_MESSAGE_PATTERNS` as Actions variables, one regular expression per line. The author filter matches the GitHub actor login, for example `^renovate$`. Logins ending in `[bot]` are already excluded. The message filter checks available PR, issue, review, comment and release text, for example `^chore\(deps\):`. Push events supply no commit message for that filter. Check that your patterns preserve your own activity.
 
 ### Verify your setup
 
-After step 6, go to *Actions* → *Dead Man's Switch* → *Run
-workflow* (leave inputs at defaults). Manual dispatch does NOT call
-`api.github.com` (by design — see *Hard limitations* below), but
-the constructor still runs every other validation. Look at the run
-log for:
+Open *Actions → Dead Man’s Switch → Run workflow* and select `armed=false`. Before a terminal state has been recorded, this self-test validates the switch configuration and sends the configured test messages to your own mailbox. A malformed activity token, invalid regular expression or unrecognized `CHECK_PUBLIC_ACTIVITY` value appears in the run log. When the monitored login differs from the repository owner, the log prints a notice so you can check its spelling. Manual dispatch skips the public feed, so it cannot verify token expiration or API access.
 
-- a `::notice::GH_USERNAME ... differs from
-  GITHUB_REPOSITORY_OWNER ...` line (if you set `GH_USERNAME`),
-- a startup failure with `Invalid regex in BOT_AUTHOR_PATTERNS`
-  (if your regex is malformed),
-- a startup failure with `GH_ACTIVITY_TOKEN contains whitespace,
-  newlines, or non-base64-safe characters` (if you pasted the
-  token with stray whitespace),
-- a startup failure with `CHECK_PUBLIC_ACTIVITY must be 'true',
-  'false', or empty` (if you set it to `yes`/`1`/`TRUE`).
-
-If the run is green and none of those notices appear, your
-configuration is valid — wait for the next scheduled cron (default:
-09:00 UTC daily) for the first real events-feed query.
+The first armed scheduled run **after the heartbeat deadline** exercises the feed. A `Public activity override: keeping ALIVE` notice identifies the event type, repository and timestamp that prevented escalation. If the activity check is inconclusive, the run fails before writing a warning or sending final messages. Check the Actions log and the token’s expiry. Replace `GH_ACTIVITY_TOKEN` before it expires and revoke the old token after verifying the replacement. The switch sends no token-expiration reminders. If public activity has repeatedly kept the switch alive, a manual `armed=false` test also checks the SMTP login after an app-password rotation.
 
 ### What gets checked
 
-`PushEvent`, `PullRequestEvent`, `PullRequestReviewEvent`,
-`PullRequestReviewCommentEvent`, `IssueCommentEvent`, `IssuesEvent`,
-`CreateEvent`, `DeleteEvent`, `ReleaseEvent`, `CommitCommentEvent`,
-`GollumEvent`, `MemberEvent`, `PublicEvent`, `DiscussionEvent`,
-`DiscussionCommentEvent`. Watching/starring/forking is ignored — too
-passive to count as "still alive".
+The event must belong to the monitored login and a public repository other than this switch. The switch accepts the following GitHub event types.
 
-### Recommended interval
+- `PushEvent`, `CreateEvent`, `DeleteEvent`, `ReleaseEvent`, `CommitCommentEvent`
+- `PullRequestEvent`, `PullRequestReviewEvent`, `PullRequestReviewCommentEvent`, `IssuesEvent`, `IssueCommentEvent`
+- `GollumEvent` (wiki edits), `MemberEvent`, `PublicEvent`, `DiscussionEvent`, `DiscussionCommentEvent`
 
-The GitHub events feed returns at most **30 days** of activity. If
-your `HEARTBEAT_INTERVAL` is ≤ 720h (30 days), the feature can fully
-extend the heartbeat window. If you set a longer interval, the
-feature is silently capped at 30 days — the workflow log emits a
-`::notice::` you'll see in the Actions tab.
+Watching, starring and forking do not count. Private activity and GitHub Enterprise Server activity are outside the GitHub.com public feed. An automated push to a backup mirror under your own login can satisfy this check. Use a separate automation identity or keep the optional feed disabled if the mirror would mask inactivity.
 
-### Hard limitations
+The switch reads up to three pages of 100 events. GitHub retains up to 300 events from the past 30 days and documents delays of 30 seconds to six hours. A recent push elsewhere may therefore be absent when the switch checks. A push to this switch’s default branch remains the direct way to record a heartbeat. The optional lookup sends the configured login and any activity token to GitHub over HTTPS. [GitHub Events API limits and latency](https://docs.github.com/en/rest/activity/events#about-github-events)
 
-- **30-day / 300-event API ceiling.** The events feed returns at
-  most 30 days of activity and at most 300 events. Heartbeat
-  intervals longer than 30 days are silently clamped to 30 days
-  (with a `::notice::`).
-- **30 events per page, no pagination.** The feed reads only the
-  most recent 30 events. If you maintain many repos and Dependabot/
-  Renovate churn produces >30 bot events in the most recent slice
-  of your activity, your human events can fall off the page. Tight
-  `BOT_AUTHOR_PATTERNS` won't help (the events are already in the
-  30 we received); rely on commit-only liveness in that case.
-- **~5-minute events-feed lag.** GitHub documents the events API as
-  eventually consistent. A cron firing minutes after a real commit
-  elsewhere may still see an empty feed and advance state. One
-  missed cycle costs one warning commit; recovery is automatic on
-  the next cron.
-- **Org-owned repos.** `GITHUB_REPOSITORY_OWNER` is the **org**
-  login, not yours. **You must set `GH_USERNAME`** to your personal
-  handle, otherwise the feature queries the org's activity stream
-  (which is usually near-empty).
-- **GitHub Enterprise Server is unsupported.** `api.github.com` is
-  hardcoded; GHES would require routing to `${GITHUB_API_URL}`.
-- **Account renamed?** Update `GH_USERNAME` immediately. A rename
-  without an update silently degrades to commit-only liveness — the
-  old handle 404s, fail-closed fires, no email alert.
-- **Bot filtering uses actor identity only.** As of GitHub's
-  2025-10-07 API change, PushEvents no longer expose per-commit
-  author/message data — message-pattern filtering only meaningfully
-  applies to PR/issue/comment/review/release events.
-- **Backup mirrors with auto-pushing `dms_bot` are unsupported.**
-  See the *Threat model addition* below.
-- **Self-hosted runners with corporate TLS interception:** if your
-  runner uses a custom CA bundle, set `SSL_CERT_FILE` accordingly.
-  The script does not disable TLS verification.
-- **Manual dispatch does NOT call the API** (state-safe verification
-  only — no rate-limit burn on every "test" click). All *startup*
-  validation still runs, so manual dispatch is the right way to
-  verify your variables before the first scheduled cron — see
-  *Verify your setup* above.
-- **Long override streaks hide SMTP credential rot.** When the
-  override rescues the switch every cycle, the warning handler's
-  pre-flight SMTP login never runs. A rotated App Password or
-  revoked 2FA only surfaces at PASSED_AWAY. If you've been on an
-  override streak for a long time, manually run the workflow with
-  `armed=false` to exercise the test-mode SMTP path.
-- **Failure mode:** if the API is unreachable or your token expires,
-  the switch silently falls back to commit-only liveness. **You are
-  responsible for rotating the PAT before it expires** — there are no
-  email reminders.
-
-### Privacy notice
-
-Enabling this feature makes the workflow query `api.github.com` for
-your public activity (already world-readable data). Two practical
-notes:
-
-- The PAT lives in your repo secrets — keep the repo private.
-- **Self-hosted runners**: the PAT in your `Authorization` header
-  reaches GitHub from your runner's IP. GitHub-side logs will link
-  your runner IP to your token. For maximum privacy, leave
-  `CHECK_PUBLIC_ACTIVITY=false` and rely on commit-only liveness.
-
-### Threat model addition
-
-This feature **makes the switch rely on GitHub's API being right
-about you.** If GitHub's events feed says you were active when you
-weren't (API bug, MITM on the runner's egress, account compromise),
-the switch treats you as alive and never fires. Treat this feature
-as **defense in depth** — it can keep you alive when you've been
-quiet in *this* repo but active elsewhere; it should not be your
-sole liveness signal.
-
-Your `BOT_AUTHOR_PATTERNS` / `BOT_MESSAGE_PATTERNS` are also part of
-the security perimeter. A too-permissive filter could classify your
-own human activity as bot noise and let the switch fire while you're
-alive. A too-restrictive filter could let a Dependabot PR merge mask
-real inactivity. **Defaults lean toward over-firing**: if in doubt,
-leave the patterns empty.
-
-**Backup mirrors are NOT supported by the existing filter knobs.**
-The built-in self-exclusion only covers the current repo
-(`$GITHUB_REPOSITORY`). If you maintain a backup mirror where
-`dms_bot` auto-pushes the same warning commits, the mirror's
-PushEvents look identical to genuine activity on the events feed —
-they're tagged with **your** GitHub username (`actor.login`), not
-with the commit author. `BOT_AUTHOR_PATTERNS` matches the GitHub
-username (the events feed exposes no commit-author info beyond the
-2025-10-07 PushEvent change), so adding `dms_bot` to it has no
-effect. If you run a backup mirror, either keep
-`CHECK_PUBLIC_ACTIVITY=false`, or accept that the override may rescue
-the switch from the mirror's auto-push rather than from genuine
-activity.
+Use a heartbeat interval of at most 720 hours when relying on the public feed. If the API fails, relevant events are malformed, or the available events cannot cover the requested window, the switch holds escalation unless it finds an eligible positive event. A complete window with no eligible activity lets the usual warning and delivery schedule proceed.
 
 ## 🔧 Email Setup Guide
 
@@ -517,7 +303,7 @@ This dead man's switch supports **11 major email providers** across 18 domain al
 | **Mail.com**        | mail.com                      | Free email with many domains                                                          |
 | **Yandex**          | yandex.com, yandex.ru         | Russian email service                                                                 |
 
-All providers use SMTP with TLS encryption on port 587.
+All configured providers use STARTTLS on port 587. The client verifies the certificate chain and hostname before it authenticates.
 
 ### Gmail Setup (Recommended)
 1. Enable 2-Factor Authentication
@@ -563,7 +349,7 @@ graph TD
     F -->|Yes| G[✅ Alive — do nothing]
     F -->|No| H{Warnings remaining?}
     H -->|Yes| I[📝 Write a 'warning issued' commit -<br/>no email is sent at this stage]
-    H -->|No| J[📮 Open SMTP, write 'passed away' commit,<br/>then send final emails to real recipients]
+    H -->|No| J[📮 Verify SMTP, checkpoint each accepted email,<br/>then write the terminal commit]
 ```
 
 > **Important:** Warning steps create a commit in the repo; they do **not** send you an email. If you want to be notified the countdown is in progress, watch the repo's commit history or the Actions runs.
@@ -572,7 +358,7 @@ graph TD
 
 ### 🔒 **Maximum Privacy**
 - **Private Repository:** Your configuration stays confidential
-- **No External Services (by default):** Everything runs on GitHub's infrastructure. The one exception is the opt-in public-activity feature — when `CHECK_PUBLIC_ACTIVITY=true`, the workflow makes a single authenticated GET to `api.github.com/users/<you>/events/public` per run.
+- **Services used:** GitHub hosts the code and authenticated activity records. Your configured SMTP provider receives the messages and delivers them to the destination mail systems.
 - **Self-Hosted Option:** Run on your own GitHub Actions runner for ultimate privacy
 - **No Data Collection:** We don't see or store anything
 
@@ -581,7 +367,7 @@ graph TD
 - Environment variables for sensitive data
 - 100% pytest-covered Python with explicit error handling on every git/SMTP boundary
 - Git-based authentication (no API keys stored)
-- Reserved env var names (PATH, HOME, GITHUB_TOKEN, etc.) are refused if you accidentally use them as repo variable names
+- Templates read only explicitly mapped values. Git uses a repository-scoped transport header kept outside the checkout.
 
 ## 📈 Advanced Usage
 
@@ -600,7 +386,7 @@ schedule:
 
 ### Environment Variables for Dynamic Content
 
-Add repository secrets/variables for dynamic email content:
+Put only the names your templates need in the DMS_TEMPLATE_VALUES JSON secret. A local invocation also accepts explicitly prefixed variables such as DMS_TEMPLATE_BACKUP_CONTACT. For example, these names could be used in templates:
 
 ```
 LAPTOP_PASSWORD=your_password

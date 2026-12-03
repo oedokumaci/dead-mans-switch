@@ -1,10 +1,8 @@
 """Dead Man's Switch: emails recipients when git commits stop.
 
-A single-file Python implementation designed to run from a GitHub Actions
-cron. Monitors the current git repository for owner activity (any commit
-not authored by ``dms_bot``); after ``heartbeat_interval_hours`` of silence
-the bot writes a warning commit, then sends emails to the configured
-recipients once ``number_of_warnings`` warnings have accrued.
+Scheduled runs verify the GitHub actor and server timestamp of pushes to the
+monitored default branch. After the warning ladder expires, SMTP acceptances
+are checkpointed per template before the switch records a terminal state.
 
 Run modes:
   - disarmed (default): emails are redirected to ``MY_EMAIL`` for test viewing
@@ -20,15 +18,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import http.client
 import json
 import math
 import os
 import re
 import smtplib
+import ssl
 import subprocess
+import tempfile
+import uuid
 import time
-import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -41,10 +43,10 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, TypedDict
 
+from switch_state import LiveHistory, StateError, StateWriter, git
 
-# The bot's commit author identity. Any commit with this %an value is treated
-# as a state-advancing action by the switch (warning/passed away). Commits
-# with any other author are treated as owner heartbeats.
+
+# Marker authorship is cross-checked against the authenticated GitHub push actor in live mode.
 BOT_USERNAME = "dms_bot"
 BOT_EMAIL = "dms@bot.github.com"
 
@@ -128,6 +130,20 @@ _GIT_LOG_FORMAT = (
 _PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+def _template_values() -> dict[str, str]:
+    try:
+        values = json.loads(os.getenv("DMS_TEMPLATE_VALUES") or "{}")
+    except ValueError as exc:
+        raise DeadMansSwitchException("DMS_TEMPLATE_VALUES must be a JSON object of strings.") from exc
+    if not isinstance(values, dict) or not all(isinstance(v, str) for v in values.values()):
+        raise DeadMansSwitchException("DMS_TEMPLATE_VALUES must be a JSON object of strings.")
+    # Explicit mappings for local runs and the shipped example placeholders.
+    for name, value in os.environ.items():
+        if name.startswith("DMS_TEMPLATE_") and name != "DMS_TEMPLATE_VALUES" and value:
+            values.setdefault(name.removeprefix("DMS_TEMPLATE_"), value)
+    return values
+
+
 def _substitute_env(text: str, source: Mapping[str, str], path: Path) -> str:
     """Replace every ``${VAR}`` in ``text`` with ``source[VAR]``.
 
@@ -142,7 +158,7 @@ def _substitute_env(text: str, source: Mapping[str, str], path: Path) -> str:
         except KeyError as e:
             raise DeadMansSwitchException(
                 f"Missing environment variable ${{{key}}} for template {path}. "
-                "Set it as a repo secret or variable."
+                "Add it to DMS_TEMPLATE_VALUES or set a DMS_TEMPLATE_ prefixed variable."
             ) from e
 
     return _PLACEHOLDER_RE.sub(replace, text)
@@ -261,101 +277,6 @@ class Commit:
         """
         return self.user == BOT_USERNAME and self.email == BOT_EMAIL
 
-    def write_to_repo(self) -> None:
-        """Push an empty commit authored as the bot.
-
-        After a non-zero push, performs an ``ls-remote`` check so that a
-        push which actually landed but reported failure (TCP RST after
-        success, slow ack, mid-flight SIGTERM) is treated as success
-        rather than silently bricking the switch via the next cron's
-        ALREADY_DECLARED_DEAD branch.
-
-        Raises:
-            DeadMansSwitchException: commit failed, or push failed AND the
-                remote does not have our new commit.
-        """
-        env = os.environ.copy()
-        # Force the author/committer identity regardless of the runner's
-        # local git config — eliminates a class of fragile-fixture failures.
-        env["GIT_AUTHOR_NAME"] = BOT_USERNAME
-        env["GIT_AUTHOR_EMAIL"] = BOT_EMAIL
-        env["GIT_COMMITTER_NAME"] = BOT_USERNAME
-        env["GIT_COMMITTER_EMAIL"] = BOT_EMAIL
-        try:
-            subprocess.run(
-                ["git", "commit", "--allow-empty", "--message", self.message],
-                env=env,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        except subprocess.CalledProcessError as e:
-            # Surface the underlying git stderr — pre-commit hooks
-            # (e.g. mandatory GPG signing on the runner) would otherwise
-            # produce an opaque "exit 1" with no diagnostic.
-            raise DeadMansSwitchException(
-                f"git commit failed: {e}\nstderr: {(e.stderr or '').strip()}"
-            ) from e
-        local_sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True
-        ).strip()
-        try:
-            subprocess.run(
-                ["git", "push"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        except subprocess.CalledProcessError as e:
-            # The push *might* have actually landed on the remote even
-            # though the client reported failure. Ask origin directly.
-            if _remote_has_commit(local_sha):
-                # Remote has our commit — proceed as if push succeeded.
-                # If we instead raised here, the next cron run would
-                # observe the terminal state on the remote, bail out as
-                # ALREADY_DECLARED_DEAD, and never email anyone.
-                print(
-                    f"::warning::git push reported failure but the remote "
-                    f"already has {local_sha[:8]} — treating as success."
-                )
-                return
-            # Rollback so the local repo doesn't claim state that the remote
-            # doesn't reflect. On ephemeral CI runners this is moot, but it
-            # matters for local invocations and test cleanup.
-            subprocess.run(["git", "reset", "--hard", "HEAD~1"], check=False)
-            raise DeadMansSwitchException(
-                f"git push failed: {e}\nstderr: {(e.stderr or '').strip()}"
-            ) from e
-
-
-def _remote_has_commit(sha: str) -> bool:
-    """Return True iff any remote-tracking ref contains ``sha``.
-
-    Implementation note: an earlier version used
-    ``git merge-base --is-ancestor <sha> origin/HEAD``, which broke in
-    real CI because ``actions/checkout@v4`` does not always populate the
-    symbolic ref ``refs/remotes/origin/HEAD``. The current implementation
-    sweeps every ``refs/remotes/origin/*`` ref, so it works regardless of
-    whether the symbolic ref is set and regardless of which branch the
-    workflow runs on.
-    """
-    try:
-        subprocess.run(
-            ["git", "fetch", "origin"], check=True, capture_output=True
-        )
-    except subprocess.CalledProcessError:
-        return False
-    # `git branch -r --contains <sha>` lists every remote-tracking branch
-    # whose tip is at or descends from <sha>. Non-empty stdout means at
-    # least one remote ref already has our commit.
-    result = subprocess.run(
-        ["git", "branch", "-r", "--contains", sha],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        return False
-    return bool(result.stdout.strip())
 
 
 def _build_opener() -> urllib.request.OpenerDirector:
@@ -412,21 +333,18 @@ def _fetch_public_events(
     if token:
         # `Bearer` is the recommended scheme for fine-grained PATs.
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, headers=headers)
     opener = _build_opener()
-    with opener.open(request, timeout=timeout) as resp:
-        data = json.loads(resp.read())
-    # Schema-drift guard: GitHub's events feed is a JSON array. If a
-    # future API change wrapped it (e.g. `{"events": [...]}`), or if
-    # an unexpected response somehow returned 200 with a dict body,
-    # we want this to fail loudly via the caller's
-    # fail-closed-on-JSONDecodeError path rather than silently
-    # iterating over the wrong shape.
-    if not isinstance(data, list):
-        raise json.JSONDecodeError(
-            "Expected a JSON list, got " + type(data).__name__, "", 0
-        )
-    return data
+    events = []
+    for page in range(1, 4):
+        request = urllib.request.Request(f"{url}?per_page=100&page={page}", headers=headers)
+        with opener.open(request, timeout=timeout) as resp:
+            data = json.loads(resp.read())
+        if not isinstance(data, list):
+            raise json.JSONDecodeError("Expected a JSON list", "", 0)
+        events.extend(data)
+        if len(data) < 100:
+            break
+    return events
 
 
 def _truncate_for_regex(value: object) -> str:
@@ -501,14 +419,11 @@ def _has_recent_public_activity(
     dms_repo_full_name: str,
     author_patterns: list[re.Pattern[str]],
     message_patterns: list[re.Pattern[str]],
-) -> bool:
+) -> bool | None:
     """Return True iff the user has any non-bot, non-DMS-repo public
     event after ``since``.
 
-    Fail-closed: a network-level exception (HTTPError, URLError,
-    JSONDecodeError, TimeoutError) emits a ``::warning::`` and returns
-    False, so the caller treats the result as "no activity found" and
-    falls back to commit-only liveness.
+    Network and parsing failures return None so the live switch can hold escalation.
 
     Per-event errors (missing keys, wrong types) are caught and the
     event is skipped — does NOT crash the loop. Filter-logic bugs
@@ -531,11 +446,10 @@ def _has_recent_public_activity(
         # Deliberately do NOT log the full exception or URL — that
         # would be a timing oracle telling an adversary exactly when
         # the token expired or the rate-limit kicked in.
-        print(
-            "::warning::Public activity check unavailable today; "
-            "using commit-only liveness."
-        )
-        return False
+        print("::warning::Public activity is unavailable. Holding escalation until the next successful check.")
+        return None
+    incomplete = False
+    oldest = None
     for event in events:
         # The per-event try wraps ONLY the event-extraction logic
         # (parsing fields from the GitHub-supplied dict). A bug in the
@@ -545,21 +459,35 @@ def _has_recent_public_activity(
         # silently swallowed and the event counted as a non-bot.
         try:
             if not isinstance(event, dict):
+                incomplete = True
+                continue
+            if not isinstance(event.get("type"), str) or not event["type"]:
+                incomplete = True
                 continue
             if event.get("type") not in LIVENESS_EVENT_TYPES:
                 continue
+            actor = event.get("actor")
             repo = event.get("repo")
-            if isinstance(repo, dict) and repo.get("name") == dms_repo_full_name:
+            if (not isinstance(actor, dict) or not isinstance(actor.get("login"), str) or not actor["login"]
+                    or not isinstance(repo, dict) or not isinstance(repo.get("name"), str) or not repo["name"]):
+                incomplete = True
+                continue
+            if repo["name"] == dms_repo_full_name:
                 continue  # the bot's own warnings don't count
             created_at = event.get("created_at")
             if not isinstance(created_at, str):
+                incomplete = True
                 continue
             # Python >= 3.13 parses trailing `Z` natively — do NOT add
             # the `.replace("Z", "+00:00")` shim, it's vestigial.
             event_time = datetime.fromisoformat(created_at)
+            if event_time.tzinfo is None:
+                raise ValueError("timestamp lacks a timezone")
+            oldest = event_time if oldest is None else min(event_time, oldest)
             if event_time < since:
                 continue
         except (KeyError, AttributeError, TypeError, ValueError) as e:
+            incomplete = True
             event_type = (
                 event.get("type", "unknown") if isinstance(event, dict) else "unknown"
             )
@@ -570,12 +498,16 @@ def _has_recent_public_activity(
             continue
         if _is_bot_event(event, author_patterns, message_patterns):
             continue
+        if event["actor"]["login"].casefold() != username.casefold():
+            continue
         repo_name = repo.get("name", "?") if isinstance(repo, dict) else "?"
         print(
             f"::notice::Public activity override: keeping ALIVE "
             f"(latest event {event.get('type')} on {repo_name} at {created_at})"
         )
         return True
+    if incomplete or (len(events) >= 300 and (oldest is None or oldest >= since)):
+        return None
     return False
 
 
@@ -639,6 +571,7 @@ class Email:
     to: str
     subject: str
     body: str
+    message_id: str | None = None
 
     def __post_init__(self) -> None:
         # `re.fullmatch` anchors at both ends; `[^@\s,]` excludes the chars
@@ -647,18 +580,11 @@ class Email:
         # straight into the `To:` header, and an attacker-controlled multi-
         # line value would otherwise enable SMTP-header injection (Bcc, etc.).
         if not re.fullmatch(r"[^@\s,]+@[^@\s,]+\.[^@\s,]+", self.to):
-            raise DeadMansSwitchException(f"Invalid email address: {self.to!r}")
-        # The `Subject:` header is also env-substituted, so check it for
-        # the same class of injection. Python's email package raises
-        # `HeaderWriteError` on header values containing any of `\r \n
-        # \v \f \x00` at `msg.as_string()` time — that exception would
-        # surface AFTER the terminal PASSED_AWAY commit was already
-        # pushed, silencing every recipient after the offending one.
-        # Catching it at parse time means the pre-flight in
-        # `_handle_issue_warning` surfaces it before any commit is written.
+            raise DeadMansSwitchException("Invalid email address in template.")
+        # Reject malformed rendered headers during preflight, before any SMTP action.
         if any(c in self.subject for c in "\r\n\v\f\x00"):
             raise DeadMansSwitchException(
-                f"Subject contains a control character: {self.subject!r}. "
+                "Subject contains a control character. "
                 "Embedded CR/LF/VT/FF/NUL are not allowed (SMTP would reject)."
             )
 
@@ -677,7 +603,7 @@ class Email:
         Headers (everything before the first blank line) must be
         ``key: value`` pairs. ``To:`` and ``Subject:`` are required and may
         not be duplicated. ``${VAR}`` placeholders anywhere in the file are
-        substituted from ``os.environ`` and **must** be set — missing vars
+        substituted from the explicit template value mapping and **must** be set — missing vars
         raise rather than silently leaking the literal placeholder. A bare
         ``$`` not followed by ``{IDENT}`` is left as literal text (so
         ``"$5"`` and ``"$HOME"`` work in bodies without escaping).
@@ -719,7 +645,7 @@ class Email:
                 break
             if ":" not in line:
                 raise DeadMansSwitchException(
-                    f"Malformed header in {path_to_txt} (no ':'): {line!r}"
+                    f"Malformed header in {path_to_txt} (missing colon)."
                 )
             key, _, value = line.partition(":")
             key = key.strip().lower()
@@ -738,9 +664,10 @@ class Email:
 
         body = "\n".join(lines[body_start:]).strip()
 
-        to_email = _substitute_env(headers["to"], os.environ, path_to_txt)
-        subject = _substitute_env(headers["subject"], os.environ, path_to_txt)
-        body = _substitute_env(body, os.environ, path_to_txt)
+        values = _template_values()
+        to_email = _substitute_env(headers["to"], values, path_to_txt)
+        subject = _substitute_env(headers["subject"], values, path_to_txt)
+        body = _substitute_env(body, values, path_to_txt)
 
         return cls(to=to_email, subject=subject, body=body)
 
@@ -794,14 +721,10 @@ class EmailServer:
                 "For Gmail, use an App Password (not your regular password). "
                 "You must enable 2FA first, then generate an App Password."
             )
-        # Apply the same injection-safety regex used for recipients. A
-        # MY_EMAIL secret pasted with stray whitespace/CRLF (Windows
-        # clipboards sometimes append \r\n) would otherwise pass through
-        # here, get baked into `msg["From"]`, and crash MIMEMultipart at
-        # send time — AFTER the terminal commit has been pushed.
+        # Validate the sender before any SMTP transaction.
         if not re.fullmatch(r"[^@\s,]+@[^@\s,]+\.[^@\s,]+", email):
             raise DeadMansSwitchException(
-                f"MY_EMAIL is not a valid email address: {email!r}. "
+                "MY_EMAIL is not a valid email address. "
                 "Check for stray whitespace or newlines in the secret value."
             )
         self._email: str = email
@@ -811,7 +734,7 @@ class EmailServer:
         smtp_config = self.SMTP_CONFIGS.get(domain)
         if not smtp_config:
             raise DeadMansSwitchException(
-                f"Unsupported email provider: {domain}. "
+                 "Unsupported email provider. "
                 f"Supported providers: {', '.join(sorted(self.SMTP_CONFIGS.keys()))}"
             )
         self._smtp_config: SMTPConfig = smtp_config
@@ -841,8 +764,6 @@ class EmailServer:
             finally:
                 self._smtp_server = None
 
-        if exc_type is not None:
-            traceback.print_exc()
         # Implicit `return None` — never suppresses an exception.
 
     def _get_smtp_server(self) -> smtplib.SMTP:
@@ -853,21 +774,19 @@ class EmailServer:
                 self._smtp_config["port"],
                 timeout=self.SMTP_TIMEOUT_SECONDS,
             )
-            server.starttls()
-            server.login(self._email, self._password)
+            try:
+                server.starttls(context=ssl.create_default_context())
+                server.login(self._email, self._password)
+            except (smtplib.SMTPException, OSError):
+                server.close()
+                raise
             return server
-        except smtplib.SMTPAuthenticationError as e:
-            raise DeadMansSwitchException(
-                "Failed to authenticate with email server. "
-                "Check MY_EMAIL and MY_PASSWORD (app password for Gmail). "
-                f"Error: {e}"
-            ) from e
-        except smtplib.SMTPException as e:
-            raise DeadMansSwitchException(f"SMTP error occurred: {e}") from e
-        except Exception as e:
-            raise DeadMansSwitchException(
-                f"Failed to connect to email server: {e}"
-            ) from e
+        except smtplib.SMTPAuthenticationError:
+            raise DeadMansSwitchException("Failed to authenticate with email server. Check MY_EMAIL and MY_PASSWORD.") from None
+        except smtplib.SMTPException as exc:
+            raise DeadMansSwitchException(f"SMTP error occurred ({type(exc).__name__}).") from None
+        except OSError as exc:
+            raise DeadMansSwitchException(f"Failed to connect to email server ({type(exc).__name__}).") from None
 
     def _send(self, email: Email) -> None:
         """Send one email. Requires an active ``with`` block."""
@@ -885,12 +804,14 @@ class EmailServer:
             msg["From"] = self._email
             msg["To"] = email.to
             msg["Subject"] = email.subject
+            if email.message_id:
+                msg["Message-ID"] = email.message_id
             msg.attach(MIMEText(email.body, "plain"))
             self._smtp_server.send_message(msg)
         except Exception as e:
             raise DeadMansSwitchException(
-                f"Failed to send email to {email.to}: {e}"
-            ) from e
+                f"Failed to send email ({type(e).__name__}). Check the delivery checkpoints."
+            ) from None
 
     def send_all(self, emails: list[Email]) -> None:
         """Send each email, sleeping ``SECONDS_BETWEEN_EMAILS`` between them.
@@ -1009,8 +930,11 @@ class DeadMansSwitch:
             )
         self._gh_username = gh_username or runner_owner
 
-        # Git work last — every cheap validation has already run.
-        self._remaining_warnings = self._get_remaining_warnings(number_of_warnings)
+        self._live: LiveHistory | None = None
+        self._writer: StateWriter | None = None
+        # Previews can use local legacy history. They never deliver to recipients.
+        self._remaining_warnings = (number_of_warnings if armed and not manual_dispatch
+                                    else self._get_remaining_warnings(number_of_warnings))
 
     @staticmethod
     def _passed_away_already_committed() -> bool:
@@ -1092,6 +1016,24 @@ class DeadMansSwitch:
     def run(self) -> None:
         """Dispatch to the handler for the current state."""
         state = self._get_state()
+        if self._live and state in (State.ISSUE_WARNING, State.PASSED_AWAY):
+            # The live path reads only templates at the authenticated Git revision.
+            # Local untracked, staged or edited files cannot be mailed.
+            with tempfile.TemporaryDirectory() as directory:
+                self.PATH_TO_EMAILS = Path(directory)
+                for entry in git("ls-tree", "-z", self._live.head + ":emails").split("\0"):
+                    if not entry:
+                        continue
+                    descriptor, name = entry.split("\t", 1)
+                    if descriptor.startswith("100") and name.endswith(".txt") and not name.startswith("."):
+                        blob = descriptor.split()[2]
+                        content = subprocess.check_output(["git", "cat-file", "blob", blob])
+                        (self.PATH_TO_EMAILS / name).write_bytes(content)
+                self._dispatch(state)
+            return
+        self._dispatch(state)
+
+    def _dispatch(self, state: State) -> None:
         match state:
             case State.DISARMED:
                 self._handle_disarmed()
@@ -1111,6 +1053,11 @@ class DeadMansSwitch:
 
     def _get_state(self) -> State:
         """Decide which state we're in. See ``State`` for what each means."""
+        if self._armed and not self._manual_dispatch:
+            self._live = LiveHistory.read(BOT_USERNAME, BOT_EMAIL)
+            self._writer = None
+            self._remaining_warnings = (self._number_of_warnings + 1 if self._live.terminal
+                                        else max(0, self._number_of_warnings - self._live.warnings))
         # ALREADY_DECLARED_DEAD takes precedence over DISARMED so that a
         # user toggling ARMED=false after the switch has already fired
         # doesn't restart daily test emails (which would also keep landing
@@ -1119,8 +1066,13 @@ class DeadMansSwitch:
             return State.ALREADY_DECLARED_DEAD
         if not self._armed:
             return State.DISARMED
-        last_commit = Commit.from_last_commit()
-        hours_since = last_commit.hours_since
+        if self._live:
+            assert self._live.last_signal is not None
+            hours_since = (datetime.now(timezone.utc) - self._live.last_signal).total_seconds() / 3600
+            if hours_since < -self.CLOCK_DRIFT_TOLERANCE_HOURS:
+                raise DeadMansSwitchException("GitHub reported a future push time. Verify clocks before retrying.")
+        else:
+            hours_since = Commit.from_last_commit().hours_since
         print(f"Hours since last commit: {hours_since}")
         # Future-dated commits beyond a small tolerance are treated as
         # "interval passed" — otherwise a clock-skewed or deliberately
@@ -1137,18 +1089,18 @@ class DeadMansSwitch:
             # interval has actually passed. Manual dispatch short-
             # circuits to keep state-verification runs deterministic
             # and to avoid burning rate-limit on every "test" click.
-            if (
-                self._check_public_activity
-                and not self._manual_dispatch
-                and self._consult_public_activity()
-            ):
-                return State.ALIVE
+            if self._check_public_activity and not self._manual_dispatch:
+                activity = self._consult_public_activity()
+                if activity is None:
+                    raise DeadMansSwitchException("Public activity is inconclusive; holding all escalation until retry.")
+                if activity:
+                    return State.ALIVE
             if self._remaining_warnings <= 0:
                 return State.PASSED_AWAY
             return State.ISSUE_WARNING
         return State.ALIVE
 
-    def _consult_public_activity(self) -> bool:
+    def _consult_public_activity(self) -> bool | None:
         """Return True iff the owner has recent non-bot public
         activity. Wraps ``_has_recent_public_activity`` with the
         runtime-only concerns (username resolution, lookback cap,
@@ -1159,7 +1111,7 @@ class DeadMansSwitch:
                 "GH_USERNAME / GITHUB_REPOSITORY_OWNER is set; "
                 "skipping public-activity check."
             )
-            return False
+            return None
         capped_hours = min(
             self._heartbeat_interval_hours,
             EVENTS_API_MAX_DAYS * 24,
@@ -1172,7 +1124,7 @@ class DeadMansSwitch:
                 f"Looking back {capped_hours}h."
             )
         since = datetime.now(timezone.utc) - timedelta(hours=capped_hours)
-        return _has_recent_public_activity(
+        result = _has_recent_public_activity(
             username=self._gh_username,
             token=self._activity_token,
             since=since,
@@ -1180,6 +1132,9 @@ class DeadMansSwitch:
             author_patterns=self._author_patterns,
             message_patterns=self._message_patterns,
         )
+        if result is False and capped_hours < self._heartbeat_interval_hours:
+            return None
+        return result
 
     def _email_template_paths(self) -> list[Path]:
         """List every ``*.txt`` file under the emails directory.
@@ -1276,12 +1231,8 @@ class DeadMansSwitch:
                 "advance state). Templates parsed successfully."
             )
             return
-        Commit(
-            message=State.ISSUE_WARNING,
-            user=BOT_USERNAME,
-            email=BOT_EMAIL,
-            timestamp=datetime.now(timezone.utc),
-        ).write_to_repo()
+        self._delivery_key()
+        self._checkpoint(State.ISSUE_WARNING)
 
     def _handle_passed_away(self) -> None:
         if not self._email_template_paths():
@@ -1325,22 +1276,54 @@ class DeadMansSwitch:
                 server.send_all(redirected)
             return
 
-        # Real PASSED_AWAY: open the SMTP connection FIRST so a transient
-        # failure (TLS/auth/DNS) cannot land a terminal commit with zero
-        # recipients reached. Then commit terminal state (so a partial
-        # send_all failure can't cause duplicate "I'm dead" emails on
-        # retry — the next cron sees ALREADY_DECLARED_DEAD and bails out).
-        # Trade-off accepted: a total send failure after a successful
-        # commit-and-push leaves some recipients un-notified. We prefer
-        # that to delivering the mortality message twice.
-        with server:
-            Commit(
-                message=State.PASSED_AWAY,
-                user=BOT_USERNAME,
-                email=BOT_EMAIL,
-                timestamp=datetime.now(timezone.utc),
-            ).write_to_repo()
-            server.send_all(emails)
+        assert self._live is not None
+        # Public receipts use only data already committed to Git. An optional
+        # independent key also detects changes to privately supplied template values.
+        items = []
+        secret = self._delivery_key()
+        for path, email in zip(self._email_template_paths(), emails, strict=True):
+            identity = [os.environ["GITHUB_REPOSITORY"].lower(), path.name,
+                        hashlib.sha256(path.read_bytes()).hexdigest()]
+            canonical = json.dumps(identity).encode()
+            if secret:
+                rendered = json.dumps([server.email, email.to, email.subject, email.body]).encode()
+                key = hmac.new(secret, canonical + b"\0" + rendered, hashlib.sha256).hexdigest()
+            else:
+                key = hashlib.sha256(canonical).hexdigest()
+            items.append((key, replace(email, message_id=f"<{key}@dead-mans-switch.invalid>")))
+        manifest = hashlib.sha256("".join(key for key, _ in items).encode()).hexdigest()
+        if self._live.manifest and self._live.manifest != manifest:
+            raise DeadMansSwitchException("Delivery configuration changed during a partial send. Reconcile before resuming.")
+        if self._live.lease_time and datetime.now(timezone.utc) - self._live.lease_time < timedelta(minutes=30):
+            raise DeadMansSwitchException("Another delivery was claimed within 30 minutes. Retry after its lease expires.")
+        pending = [(key, email) for key, email in items if key not in self._live.delivered]
+        if pending:
+            with server:
+                # A unique compare-and-swap claim elects a single run before SMTP. Compare
+                # remote HEAD again for each recipient to detect a new owner heartbeat.
+                self._checkpoint(f"dms delivery claim {manifest} {uuid.uuid4().hex}")
+                assert self._writer is not None
+                for index, (key, email) in enumerate(pending):
+                    self._writer.remote_tip()
+                    server.send_all([email])
+                    self._checkpoint(f"dms delivery sent {key}")
+                    if index + 1 < len(pending):
+                        time.sleep(server.SECONDS_BETWEEN_EMAILS)
+        self._checkpoint(State.PASSED_AWAY)
+
+    @staticmethod
+    def _delivery_key() -> bytes | None:
+        secret = os.environ.get("DMS_DELIVERY_KEY")
+        if secret and len(secret) < 32:
+            raise DeadMansSwitchException("DMS_DELIVERY_KEY must contain at least 32 characters.")
+        return secret.encode() if secret else None
+
+    def _checkpoint(self, message: str) -> None:
+
+        assert self._live is not None
+        if self._writer is None:
+            self._writer = StateWriter(self._live.head, self._live.branch)
+        self._writer.write(message, BOT_USERNAME, BOT_EMAIL)
 
 
 def _refuse_if_owner_is_bot() -> None:
@@ -1419,4 +1402,7 @@ Examples:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (DeadMansSwitchException, StateError) as exc:
+        raise SystemExit(str(exc)) from None

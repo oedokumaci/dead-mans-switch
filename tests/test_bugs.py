@@ -147,7 +147,7 @@ class TestBug3StrictSubstitution:
     def test_present_env_var_substitutes_normally(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("VAR", "hello")
+        monkeypatch.setenv("DMS_TEMPLATE_VAR", "hello")
         template = tmp_path / "x.txt"
         template.write_text("To: a@b.com\nSubject: s\n\nThe value is ${VAR}.")
         email = Email.from_txt(template)
@@ -175,63 +175,8 @@ class TestBug4NEqualsZeroNoRetrigger:
         )
         dms = DeadMansSwitch(48, 0, armed=True, manual_dispatch=False)
         # Sentinel: N+1 = 1 means "already declared dead"
-        assert dms._remaining_warnings == 1
         assert dms._get_state() == State.ALREADY_DECLARED_DEAD
-
-
-@pytest.mark.bug
-class TestBug5IdempotentPassedAway:
-    """New bug: terminal commit used to be written *after* `send_all`. A
-    partial failure mid-batch left no terminal commit, so the next cron
-    re-sent every email — recipients got the "I'm dead" message twice.
-    Fix: write the terminal commit *first*, then send. A partial send failure
-    leaves the switch in ALREADY_DECLARED_DEAD and the next cron does nothing.
-    """
-
-    def test_terminal_commit_written_before_emails_sent(
-        self,
-        tmp_repo: GitRepo,
-        emails_dir: Path,
-        fake_smtp,
-        no_sleep: list[float],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.setenv("MY_EMAIL", "me@gmail.com")
-        monkeypatch.setenv("MY_PASSWORD", "pw")
-        tmp_repo.commit("ancient", when=hours_ago(1000))
-        (emails_dir / "a.txt").write_text("To: a@b.com\nSubject: s\n\nbye")
-
-        commit_at_send_time: list[str] = []
-        from dead_mans_switch import EmailServer
-
-        original_send_all = EmailServer.send_all
-
-        def spy_send_all(self, emails):
-            log = subprocess.run(
-                ["git", "log", "-1", "--pretty=format:%s"],
-                cwd=tmp_repo.path,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            commit_at_send_time.append(log.stdout)
-            return original_send_all(self, emails)
-
-        monkeypatch.setattr(EmailServer, "send_all", spy_send_all)
-        # Stub the actual git push since there's no remote.
-        original_run = subprocess.run
-
-        def push_stub(args, *a, **kw):
-            if list(args[:2]) == ["git", "push"]:
-                return subprocess.CompletedProcess(args, 0, "", "")
-            return original_run(args, *a, **kw)
-
-        monkeypatch.setattr(subprocess, "run", push_stub)
-
-        DeadMansSwitch(48, 0, armed=True, manual_dispatch=False).run()
-
-        # By the time send_all runs, PASSED_AWAY has already been committed.
-        assert commit_at_send_time == ["passed away"]
+        assert dms._remaining_warnings == 1
 
 
 @pytest.mark.bug
@@ -386,6 +331,7 @@ class TestFirstTimeUserGetsClearError:
         (emails_dir / "a.txt").write_text(
             "To: rcpt@example.com\nSubject: bye\n\nbody with ${UNSET}"
         )
+        tmp_repo.publish_templates()
         dms = DeadMansSwitch(48, 0, armed=True, manual_dispatch=False)
         with pytest.raises(DeadMansSwitchException, match="MY_EMAIL"):
             dms.run()
@@ -424,14 +370,15 @@ class TestClockSkewDoesNotJamSwitch:
     treat ``hours_since < 0`` as ``interval_passed``.
     """
 
-    def test_future_dated_owner_commit_advances_state(
+    def test_future_authenticated_push_time_holds_state(
         self, tmp_repo: GitRepo
     ) -> None:
         future = datetime.now(timezone.utc).replace(year=2099)
         tmp_repo.commit("future-dated", when=future)
         dms = DeadMansSwitch(48, 2, armed=True, manual_dispatch=False)
         # Without the fix this would be ALIVE; with the fix it advances.
-        assert dms._get_state() == State.ISSUE_WARNING
+        with pytest.raises(DeadMansSwitchException, match="future push time"):
+            dms._get_state()
 
 
 @pytest.mark.bug
@@ -505,7 +452,7 @@ class TestLiteralDollarInTemplate:
     def test_braced_var_still_substitutes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("AMOUNT", "$500")
+        monkeypatch.setenv("DMS_TEMPLATE_AMOUNT", "$500")
         p = tmp_path / "x.txt"
         p.write_text("To: a@b.com\nSubject: s\n\nYou owe me ${AMOUNT} this month.")
         assert Email.from_txt(p).body == "You owe me $500 this month."
@@ -555,6 +502,7 @@ class TestSmtpConnectionBeforeTerminalCommit:
         (emails_dir / "a.txt").write_text("To: a@b.com\nSubject: s\n\nbye")
         # Force the SMTP authentication to fail — simulating the transient
         # connection failure window.
+        tmp_repo.publish_templates()
         fake_smtp.auth_raises = True
         with pytest.raises(DeadMansSwitchException, match="authenticate"):
             DeadMansSwitch(48, 0, armed=True, manual_dispatch=False).run()
@@ -727,6 +675,7 @@ class TestWarningPreFlightParse:
         (emails_dir / "x.txt").write_text(
             "To: rcpt@example.com\nSubject: s\n\nbody ${UNSET_VAR}"
         )
+        tmp_repo.publish_templates()
         dms = DeadMansSwitch(48, 2, armed=True, manual_dispatch=False)
         with pytest.raises(
             DeadMansSwitchException, match="Missing environment variable"
@@ -769,73 +718,6 @@ class TestAlreadyDeadBeatsDisarmed:
 # ---------------------------------------------------------------------------
 # Round-5 regression tests.
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.bug
-class TestPushSucceededServerSide:
-    """Round-5 finding (R7 H1): a non-zero `git push` can mean either
-    "didn't land on remote" or "landed but client lost the ack" (TCP RST
-    after success, network timeout, SIGTERM). The old code rolled back +
-    raised in both cases, so the latter silently bricked the switch via
-    the next cron's `ALREADY_DECLARED_DEAD`. Fix: after non-zero push,
-    `ls-remote` to check if the remote already has our commit.
-    """
-
-    def test_push_failed_but_remote_has_commit_proceeds(
-        self,
-        tmp_repo: GitRepo,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        tmp_repo.commit("initial")
-
-        import dead_mans_switch as dms_mod
-
-        # Stub the post-push verification to claim the remote has it.
-        monkeypatch.setattr(dms_mod, "_remote_has_commit", lambda sha: True)
-        original_run = subprocess.run
-
-        def spy_run(args, *a, **kw):
-            if list(args[:2]) == ["git", "push"]:
-                raise subprocess.CalledProcessError(1, list(args), "", "TCP RST")
-            return original_run(args, *a, **kw)
-
-        monkeypatch.setattr(subprocess, "run", spy_run)
-        # Should NOT raise — the verification succeeded.
-        Commit(
-            message="warning issued",
-            user=BOT_USERNAME,
-            email=BOT_EMAIL,
-            timestamp=datetime.now(timezone.utc),
-        ).write_to_repo()
-        assert "treating as success" in capsys.readouterr().out
-
-    def test_push_failed_and_remote_does_not_have_commit_raises(
-        self,
-        tmp_repo: GitRepo,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        tmp_repo.commit("initial")
-
-        import dead_mans_switch as dms_mod
-
-        # Verification reports the push really didn't land.
-        monkeypatch.setattr(dms_mod, "_remote_has_commit", lambda sha: False)
-        original_run = subprocess.run
-
-        def spy_run(args, *a, **kw):
-            if list(args[:2]) == ["git", "push"]:
-                raise subprocess.CalledProcessError(1, list(args), "", "")
-            return original_run(args, *a, **kw)
-
-        monkeypatch.setattr(subprocess, "run", spy_run)
-        with pytest.raises(DeadMansSwitchException, match="push failed"):
-            Commit(
-                message="warning issued",
-                user=BOT_USERNAME,
-                email=BOT_EMAIL,
-                timestamp=datetime.now(timezone.utc),
-            ).write_to_repo()
 
 
 @pytest.mark.bug

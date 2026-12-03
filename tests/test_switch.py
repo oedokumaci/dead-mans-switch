@@ -18,21 +18,6 @@ from dead_mans_switch import (
 from tests.conftest import FakeSMTPState, GitRepo, hours_ago
 
 
-def _disable_pushes(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Stub `git push` so tests can run without a real remote."""
-    pushed: list[list[str]] = []
-    original_run = subprocess.run
-
-    def spy(args, *a, **kw):
-        if list(args[:2]) == ["git", "push"]:
-            pushed.append(list(args))
-            return subprocess.CompletedProcess(args, 0, "", "")
-        return original_run(args, *a, **kw)
-
-    monkeypatch.setattr(subprocess, "run", spy)
-    return pushed
-
-
 class TestConstructorValidation:
     def test_valid_init(self, tmp_repo_with_initial_commit: GitRepo) -> None:
         dms = DeadMansSwitch(48, 2, armed=False, manual_dispatch=False)
@@ -248,14 +233,14 @@ class TestRunIssueWarning:
         # regardless of the local git config — the test below verifies both
         # the message AND the author.
         (emails_dir / "rcpt.txt").write_text("To: rcpt@example.com\nSubject: s\n\nbody")
-        _disable_pushes(monkeypatch)
+        tmp_repo.publish_templates()
         dms = DeadMansSwitch(48, 2, armed=True, manual_dispatch=False)
         dms.run()
         # No emails sent
         assert fake_smtp.sent == []
         # A new "warning issued" commit was added by dms_bot.
         log = subprocess.run(
-            ["git", "log", "-1", "--pretty=format:%s|%an"],
+            ["git", "log", "-1", "origin/main", "--pretty=format:%s|%an"],
             cwd=tmp_repo.path,
             capture_output=True,
             text=True,
@@ -281,7 +266,7 @@ class TestRunPassedAway:
         (emails_dir / "gf.txt").write_text(
             "To: gf@example.com\nSubject: hi\n\nBye"
         )
-        _disable_pushes(monkeypatch)
+        tmp_repo.publish_templates()
         dms = DeadMansSwitch(48, 0, armed=True, manual_dispatch=False)
         dms.run()
         assert len(fake_smtp.sent) == 1
@@ -303,7 +288,6 @@ class TestRunPassedAway:
         (emails_dir / "gf.txt").write_text(
             "To: gf@example.com\nSubject: hi\n\nBye"
         )
-        _disable_pushes(monkeypatch)
         dms = DeadMansSwitch(48, 0, armed=True, manual_dispatch=True)
         dms.run()
         assert len(fake_smtp.sent) == 1

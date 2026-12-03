@@ -63,7 +63,7 @@ class TestFromTxt:
     def test_env_substitution_in_to(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("RCPT", "real@example.com")
+        monkeypatch.setenv("DMS_TEMPLATE_RCPT", "real@example.com")
         p = tmp_path / "msg.txt"
         p.write_text("To: ${RCPT}\nSubject: s\n\nb")
         assert Email.from_txt(p).to == "real@example.com"
@@ -71,7 +71,7 @@ class TestFromTxt:
     def test_env_substitution_in_subject(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("TOPIC", "urgent")
+        monkeypatch.setenv("DMS_TEMPLATE_TOPIC", "urgent")
         p = tmp_path / "msg.txt"
         p.write_text("To: a@b.com\nSubject: ${TOPIC}!\n\nbody")
         assert Email.from_txt(p).subject == "urgent!"
@@ -79,7 +79,7 @@ class TestFromTxt:
     def test_env_substitution_in_body(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("SECRET", "rosebud")
+        monkeypatch.setenv("DMS_TEMPLATE_SECRET", "rosebud")
         p = tmp_path / "msg.txt"
         p.write_text("To: a@b.com\nSubject: s\n\nThe password is ${SECRET}.")
         assert Email.from_txt(p).body == "The password is rosebud."
@@ -103,7 +103,7 @@ class TestFromTxt:
     def test_invalid_email_after_substitution_raises(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("BAD", "not-an-email")
+        monkeypatch.setenv("DMS_TEMPLATE_BAD", "not-an-email")
         p = tmp_path / "msg.txt"
         p.write_text("To: ${BAD}\nSubject: s\n\nb")
         with pytest.raises(DeadMansSwitchException):

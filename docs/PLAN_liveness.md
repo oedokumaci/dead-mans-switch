@@ -1,6 +1,6 @@
 # Liveness via Public GitHub Activity — Implementation Plan
 
-**Status:** Spec'd, reviewed twice (round-7 + round-8). Ready to implement. v2.1.0 candidate (minor bump — opt-in additive feature).
+**Historical design record.** The current runtime authenticates default-branch pushes, reads multiple public-event pages, and holds escalation on inconclusive activity. See the README for current behavior and migration instructions.
 
 **Provenance:** Initial research from five independent Opus reviewer agents (round 7). Spec revised after six independent Opus reviewer agents (round 8) including a dedicated security review. Treat the design decisions in §2 and §5 as settled; do not re-litigate without strong new evidence.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import smtplib
+import ssl
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Remove environment variables that could leak between tests."""
     for key in (
+        "DMS_TEMPLATE_VALUES", "DMS_ACTIVITY_FILE", "DMS_BRANCH", "DMS_GIT_HEADER_FILE",
         "MY_EMAIL",
         "MY_PASSWORD",
         "CHECK_PUBLIC_ACTIVITY",
@@ -45,7 +47,7 @@ class GitRepo:
     owner_name: str = "Onurcan Edokumaci"
     owner_email: str = "owner@example.com"
     owner_slug: str = "oedokumaci"
-    remote_url: str = "https://github.com/oedokumaci/dead-mans-switch.git"
+    remote_url: str = ""
 
     def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -90,12 +92,37 @@ class GitRepo:
         if allow_empty:
             args.insert(2, "--allow-empty")
         subprocess.run(args, cwd=self.path, env=env, check=True, capture_output=True)
+        self.run("push", "origin", "HEAD:main")
+
+    def publish_templates(self):
+        """Amend the last simulated owner push without changing its timestamp."""
+        date = self.run("show", "-s", "--format=%cI", "HEAD").stdout.strip()
+        self.run("add", "emails")
+        self.commit("published templates", when=datetime.fromisoformat(date))
 
 
 @pytest.fixture
 def tmp_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GitRepo:
     """Create an empty git repo with a remote and chdir into it."""
-    repo = GitRepo(path=tmp_path)
+    import switch_state
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+    repo = GitRepo(path=tmp_path, remote_url=str(bare))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/switch")
+    monkeypatch.setenv("DMS_DEFAULT_BRANCH", "main")
+    monkeypatch.setenv("DMS_OWNER_TYPE", "User")
+    monkeypatch.setenv("DMS_DELIVERY_KEY", "test-key-" * 8)
+    def local_activity(branch):
+        owner = os.environ["GITHUB_REPOSITORY"].split("/")[0]
+        events = []
+        for line in repo.run("log", "--first-parent", "--format=%H%x00%an%x00%cI").stdout.splitlines():
+            sha, name, stamp = line.split("\0")
+            actor = "github-actions[bot]" if name == "dms_bot" else owner
+            events.append(dict(ref=f"refs/heads/{branch}", after=sha, timestamp=stamp,
+                               actor={"login": actor}, activity_type="push"))
+        return events
+    monkeypatch.setattr(switch_state, "repository_activity", local_activity)
+    monkeypatch.setattr(switch_state, "verify_origin", lambda: "https://github.com/owner/switch")
     subprocess.run(
         ["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True
     )
@@ -116,6 +143,9 @@ def tmp_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GitRepo:
     )
     # The Commit class assumes the script lives in this repo to find PATH_TO_EMAILS,
     # but the cwd is what `git` will operate on. Chdir keeps both consistent.
+    (tmp_path / "emails").mkdir()
+    (tmp_path / "emails/.gitkeep").touch()
+    repo.run("add", "emails/.gitkeep")
     monkeypatch.chdir(tmp_path)
     return repo
 
@@ -170,7 +200,8 @@ def fake_smtp(monkeypatch: pytest.MonkeyPatch) -> FakeSMTPState:
             state.port = port
             state.timeout = timeout
 
-        def starttls(self) -> None:
+        def starttls(self, *, context: ssl.SSLContext) -> None:
+            assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
             if state.starttls_raises:
                 raise smtplib.SMTPException("simulated starttls failure")
             state.started_tls = True
@@ -191,6 +222,9 @@ def fake_smtp(monkeypatch: pytest.MonkeyPatch) -> FakeSMTPState:
                     raw=msg,
                 )
             )
+
+        def close(self) -> None:
+            state.quit_called = True
 
         def quit(self) -> None:
             if state.quit_raises:
@@ -228,7 +262,7 @@ def emails_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     import dead_mans_switch as dms
 
     directory = tmp_path / "emails"
-    directory.mkdir()
+    directory.mkdir(exist_ok=True)
     monkeypatch.setattr(dms.DeadMansSwitch, "PATH_TO_EMAILS", directory)
     return directory
 
