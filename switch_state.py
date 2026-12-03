@@ -44,8 +44,11 @@ def monitored_owner(branch: str) -> str:
         default, owner_type = metadata["default_branch"], metadata["owner"]["type"]
     if branch != default:
         raise StateError("Armed delivery must use the GitHub default branch.")
+    return owner_login(repo, owner_type, os.environ.get("GH_USERNAME"))
+
+
+def owner_login(repo: str, owner_type: str, username: str | None) -> str:
     if owner_type == "Organization":
-        username = os.environ.get("GH_USERNAME")
         if not username:
             raise StateError("Set GH_USERNAME to the monitored person's GitHub login for an organization repository.")
         return username.lower()
@@ -67,6 +70,46 @@ def repository_activity(branch: str) -> list[dict]:
         raise StateError("Cannot verify repository push activity. Retry after checking GitHub access.") from exc
 
 
+def _push_time(event: dict) -> datetime:
+    timestamp = datetime.fromisoformat(event["timestamp"])
+    if timestamp.tzinfo is None:
+        raise StateError("GitHub returned an activity timestamp without a time zone.")
+    return timestamp
+
+
+_LOG_FORMAT = "--format=%H%x00%an%x00%ae%x00%s"
+
+
+def branch_pushes(branch: str, head: str, events: list[dict]) -> dict[str, dict]:
+    pushes = {}
+    for event in events:
+        if event["ref"] == f"refs/heads/{branch}" and event["activity_type"] != "branch_deletion":
+            pushes.setdefault(event["after"], event)
+    if not pushes or next(iter(pushes)) != head:
+        raise StateError("GitHub activity does not yet match the checked-out tip. Retry with a fresh checkout.")
+    return pushes
+
+
+def _first_parent(head: str, bot_name: str, bot_email: str) -> list[tuple[str, str, bool]]:
+    records = []
+    for line in git("log", "--first-parent", _LOG_FORMAT, head).split("\n"):
+        sha, name, email, message = line.split("\0", 3)
+        marker = (name, email) == (bot_name, bot_email) and (
+            message in ("passed away", "warning issued") or message.startswith("dms delivery ")
+        )
+        records.append((sha, message, marker))
+    return records
+
+
+def latest_owner_heartbeat(head: str, owner: str, pushes: dict[str, dict],
+                           bot_name: str, bot_email: str) -> datetime | None:
+    for sha, _, marker in _first_parent(head, bot_name, bot_email):
+        event = pushes.get(sha)
+        if not marker and event and event["actor"]["login"].lower() == owner:
+            return _push_time(event)
+    return None
+
+
 @dataclass
 class LiveHistory:
     head: str
@@ -83,12 +126,14 @@ class LiveHistory:
         branch = branch_name()
         head = git("rev-parse", "HEAD")
         owner = monitored_owner(branch)
-        events = repository_activity(branch)
-        pushes = {}
+        return cls.from_activity(branch, head, owner, repository_activity(branch), bot_name, bot_email)
+
+    @classmethod
+    def from_activity(cls, branch: str, head: str, owner: str, events: list[dict],
+                      bot_name: str, bot_email: str) -> LiveHistory:
+        """Verify push evidence against the local Git objects at the supplied revision."""
         for event in events:
-            if event["ref"] != f"refs/heads/{branch}":
-                continue
-            if event["activity_type"] in ("force_push", "branch_deletion"):
+            if event["ref"] == f"refs/heads/{branch}" and event["activity_type"] in ("force_push", "branch_deletion"):
                 # The old tip can contain sent or terminal receipts no longer on this
                 # branch. An unavailable old object also makes retries ambiguous.
                 abandoned = git("log", "--format=%an%x00%ae%x00%s", event["before"], "--not", head)
@@ -98,20 +143,15 @@ class LiveHistory:
                         subject == "passed away" or subject.startswith("dms delivery ")
                     ):
                         raise StateError("Branch rewrite removed a delivery checkpoint. Reconcile before resuming.")
-                if event["activity_type"] == "branch_deletion":
-                    continue
-            pushes.setdefault(event["after"], event)
-        if not pushes or next(iter(pushes)) != head:
-            raise StateError("GitHub activity does not yet match the checked-out tip. Retry with a fresh checkout.")
+        pushes = branch_pushes(branch, head, events)
         state = cls(head, branch)
         heartbeat = False
-        format_arg = "--format=%H%x00%an%x00%ae%x00%s"
-        first_parent = git("log", "--first-parent", format_arg).split("\n")
-        mainline = {line.partition("\0")[0] for line in first_parent}
+        first_parent = _first_parent(head, bot_name, bot_email)
+        mainline = {sha for sha, *_ in first_parent}
         # A normal fast-forward to a merge can put yesterday's default branch
         # on a second parent. Preserve the old permanent sentinel, and hold if
         # a partial session moved off the line whose progress we can order.
-        prior = git("log", format_arg, "--grep=^passed away$", "--grep=^dms delivery ")
+        prior = git("log", _LOG_FORMAT, "--grep=^passed away$", "--grep=^dms delivery ", head)
         for line in prior.splitlines():
             sha, name, email, message = line.split("\0", 3)
             if sha not in mainline and (name, email) == (bot_name, bot_email):
@@ -122,21 +162,15 @@ class LiveHistory:
                         return state
                     if message == "passed away" or message.startswith("dms delivery "):
                         raise StateError("A delivery checkpoint is outside first-parent history. Reconcile before resuming.")
-        for line in first_parent:
-            sha, name, email, message = line.split("\0", 3)
+        for sha, message, marker in first_parent:
             event = pushes.get(sha)
-            marker = (name, email) == (bot_name, bot_email) and (
-                message in ("passed away", "warning issued") or message.startswith("dms delivery ")
-            )
             if event is None:
                 # Missing old evidence must never cause a repeat notification.
                 if marker and (message != "warning issued" or not heartbeat):
                     raise StateError("Cannot authenticate an earlier switch checkpoint. Inspect the history before resuming.")
                 continue
             actor = event["actor"]["login"].lower()
-            timestamp = datetime.fromisoformat(event["timestamp"])
-            if timestamp.tzinfo is None:
-                raise StateError("GitHub returned an activity timestamp without a time zone.")
+            timestamp = _push_time(event)
             if marker and actor in (owner, "github-actions[bot]"):
                 if message == "passed away":
                     state.terminal = True

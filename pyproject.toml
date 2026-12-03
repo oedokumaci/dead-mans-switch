@@ -20,6 +20,8 @@ addopts = [
     "--strict-markers",
     "--cov=dead_mans_switch",
     "--cov=switch_state",
+    "--cov=switch_status",
+    "--cov=frontend.app",
     "--cov-report=term-missing",
     "--cov-branch",
     "--cov-fail-under=100",
@@ -30,7 +32,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["dead_mans_switch", "switch_state"]
+source = ["dead_mans_switch", "switch_state", "switch_status", "frontend.app"]
 
 [tool.coverage.report]
 show_missing = true

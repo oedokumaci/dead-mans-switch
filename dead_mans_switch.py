@@ -168,6 +168,10 @@ class DeadMansSwitchException(Exception):
     """Raised for any configuration, git, or email error."""
 
 
+class ActivityInconclusive(DeadMansSwitchException):
+    """Optional public activity could not establish whether to escalate."""
+
+
 class _OutOfHistoryError(DeadMansSwitchException):
     """Raised by ``Commit.from_last_commit`` when the requested ``skip``
     depth is beyond the available history.
@@ -825,6 +829,19 @@ class EmailServer:
                 time.sleep(self.SECONDS_BETWEEN_EMAILS)
 
 
+def committed_templates(revision: str, *, include_symlinks: bool = False) -> list[tuple[str, str]]:
+    """List committed template entries without opening any files or following symlinks."""
+    templates = []
+    for entry in git("ls-tree", "-z", revision + ":emails").split("\0"):
+        if not entry:
+            continue
+        descriptor, name = entry.split("\t", 1)
+        supported = descriptor.startswith("100") or (include_symlinks and descriptor.startswith("120000"))
+        if supported and name.endswith(".txt") and not name.startswith("."):
+            templates.append((name, descriptor.split()[2]))
+    return templates
+
+
 class DeadMansSwitch:
     """The state machine. Decides what to do given current git history."""
 
@@ -848,7 +865,10 @@ class DeadMansSwitch:
         number_of_warnings: int,
         armed: bool,
         manual_dispatch: bool,
+        *,
+        settings: Mapping[str, str] | None = None,
     ) -> None:
+        env = os.environ if settings is None else settings
         # Type checks before any comparison so we don't TypeError on bad input.
         if not isinstance(armed, bool):
             raise DeadMansSwitchException("Armed must be a boolean")
@@ -890,15 +910,15 @@ class DeadMansSwitch:
         # first. Matches the fail-loud philosophy of the NaN-interval
         # check above. (Plan §2.10.)
         self._check_public_activity = _parse_check_public_activity(
-            os.getenv("CHECK_PUBLIC_ACTIVITY", "false")
+            env.get("CHECK_PUBLIC_ACTIVITY", "false")
         )
         self._author_patterns = _compile_pattern_list(
-            os.getenv("BOT_AUTHOR_PATTERNS", ""), "BOT_AUTHOR_PATTERNS"
+            env.get("BOT_AUTHOR_PATTERNS", ""), "BOT_AUTHOR_PATTERNS"
         )
         self._message_patterns = _compile_pattern_list(
-            os.getenv("BOT_MESSAGE_PATTERNS", ""), "BOT_MESSAGE_PATTERNS"
+            env.get("BOT_MESSAGE_PATTERNS", ""), "BOT_MESSAGE_PATTERNS"
         )
-        token = os.getenv("GH_ACTIVITY_TOKEN", "")
+        token = env.get("GH_ACTIVITY_TOKEN", "")
         if (
             self._check_public_activity
             and token
@@ -914,8 +934,8 @@ class DeadMansSwitch:
         # account forever. Emit a NOTICE the user can spot in their
         # first cron log when the override-username differs from the
         # repo owner.
-        gh_username = os.getenv("GH_USERNAME", "")
-        runner_owner = os.getenv("GITHUB_REPOSITORY_OWNER", "")
+        gh_username = env.get("GH_USERNAME", "")
+        runner_owner = env.get("GITHUB_REPOSITORY_OWNER", "")
         if (
             self._check_public_activity
             and gh_username
@@ -929,6 +949,8 @@ class DeadMansSwitch:
                 "the wrong account."
             )
         self._gh_username = gh_username or runner_owner
+
+        self._repository = env.get("GITHUB_REPOSITORY", "")
 
         self._live: LiveHistory | None = None
         self._writer: StateWriter | None = None
@@ -1021,14 +1043,9 @@ class DeadMansSwitch:
             # Local untracked, staged or edited files cannot be mailed.
             with tempfile.TemporaryDirectory() as directory:
                 self.PATH_TO_EMAILS = Path(directory)
-                for entry in git("ls-tree", "-z", self._live.head + ":emails").split("\0"):
-                    if not entry:
-                        continue
-                    descriptor, name = entry.split("\t", 1)
-                    if descriptor.startswith("100") and name.endswith(".txt") and not name.startswith("."):
-                        blob = descriptor.split()[2]
-                        content = subprocess.check_output(["git", "cat-file", "blob", blob])
-                        (self.PATH_TO_EMAILS / name).write_bytes(content)
+                for name, blob in committed_templates(self._live.head):
+                    content = subprocess.check_output(["git", "cat-file", "blob", blob])
+                    (self.PATH_TO_EMAILS / name).write_bytes(content)
                 self._dispatch(state)
             return
         self._dispatch(state)
@@ -1051,10 +1068,10 @@ class DeadMansSwitch:
                 # it loudly instead of silently doing nothing.
                 raise AssertionError(f"unhandled state: {unhandled!r}")
 
-    def _get_state(self) -> State:
-        """Decide which state we're in. See ``State`` for what each means."""
+    def _get_state(self, history: LiveHistory | None = None) -> State:
+        """Decide the next action without dispatching it, optionally from verified history."""
         if self._armed and not self._manual_dispatch:
-            self._live = LiveHistory.read(BOT_USERNAME, BOT_EMAIL)
+            self._live = history or LiveHistory.read(BOT_USERNAME, BOT_EMAIL)
             self._writer = None
             self._remaining_warnings = (self._number_of_warnings + 1 if self._live.terminal
                                         else max(0, self._number_of_warnings - self._live.warnings))
@@ -1092,7 +1109,7 @@ class DeadMansSwitch:
             if self._check_public_activity and not self._manual_dispatch:
                 activity = self._consult_public_activity()
                 if activity is None:
-                    raise DeadMansSwitchException("Public activity is inconclusive; holding all escalation until retry.")
+                    raise ActivityInconclusive("Public activity is inconclusive; holding all escalation until retry.")
                 if activity:
                     return State.ALIVE
             if self._remaining_warnings <= 0:
@@ -1128,7 +1145,7 @@ class DeadMansSwitch:
             username=self._gh_username,
             token=self._activity_token,
             since=since,
-            dms_repo_full_name=os.getenv("GITHUB_REPOSITORY", ""),
+            dms_repo_full_name=self._repository,
             author_patterns=self._author_patterns,
             message_patterns=self._message_patterns,
         )

@@ -133,6 +133,17 @@ git push
 git commit --allow-empty -m "4 8 15 16 23 42"
 git push
 ```
+
+## View switch status locally
+
+From a current checkout of your default branch, sign in to the GitHub CLI with read access to the repository, its Actions variables and its workflow. From the repository root, start the dashboard with Python 3.13 or later.
+
+```bash
+python -m frontend.app
+```
+
+Open <http://127.0.0.1:8000/>. The page shows the repository’s armed setting, the timestamp of its last verified owner heartbeat, scheduled workflow status, and the next action under the current evidence. **Refresh status** reads a new snapshot. The dashboard binds to loopback and uses the switch’s read-only status checks. It requires no mail credentials. Use `--port 8001` to choose another local port and Ctrl+C to stop the server.
+
 ## 📧 Email Template Format
 
 Create `.txt` files in the `emails/` folder. The parser is strict:
